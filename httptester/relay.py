@@ -56,15 +56,11 @@ class AuthRelay:
             self.upstream = upstream
         log.info("relais %s:%s -> nouvelle session %s", self.listen_host, self.listen_port, upstream.username)
 
-    async def _spawn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        task = asyncio.current_task()
-        if task is not None:
-            self._tasks.add(task)
-        try:
-            await self._handle(reader, writer)
-        finally:
-            if task is not None:
-                self._tasks.discard(task)
+    def _spawn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Callback synchrone : asyncio exige une fonction non-coroutine ici."""
+        task = asyncio.create_task(self._handle(reader, writer))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._spawn, self.listen_host, self.listen_port)
@@ -134,7 +130,7 @@ class AuthRelay:
             req = (
                 f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n".encode()
                 + upstream.header
-                + b"\r\n"
+                + b"\r\n\r\n"
             )
             up_writer.write(req)
             await up_writer.drain()

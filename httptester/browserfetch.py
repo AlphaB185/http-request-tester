@@ -52,6 +52,9 @@ DEFAULT_FLAGS: tuple[str, ...] = (
     "--disk-cache-size=1",
     "--media-cache-size=1",
     "--renderer-process-limit=2",
+    "--lang=fr-FR",
+    "--accept-lang=fr-FR,fr;q=0.9",
+    "--disable-blink-features=AutomationControlled",
 )
 
 
@@ -132,6 +135,12 @@ class ChromeBrowser:
             stderr=asyncio.subprocess.DEVNULL,
         )
         await self._wait_cdp()
+        # profil « humain » : fuseau et langue du pays cible
+        try:
+            await self._call("Emulation.setTimezoneOverride", {"timezoneId": "Europe/Paris"})
+            await self._call("Emulation.setLocaleOverride", {"locale": "fr-FR"})
+        except Exception:
+            log.debug("overrides emulation indisponibles", exc_info=True)
 
     async def _wait_cdp(self, timeout: float = 30.0) -> None:
         deadline = time.monotonic() + timeout

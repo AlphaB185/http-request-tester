@@ -49,14 +49,25 @@ class AuthRelay:
         self.listen_port = listen_port
         self._server: asyncio.AbstractServer | None = None
         self._lock = asyncio.Lock()
+        self._tasks: set[asyncio.Task] = set()
 
     async def set_upstream(self, upstream: Upstream) -> None:
         async with self._lock:
             self.upstream = upstream
         log.info("relais %s:%s -> nouvelle session %s", self.listen_host, self.listen_port, upstream.username)
 
+    async def _spawn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._tasks.add(task)
+        try:
+            await self._handle(reader, writer)
+        finally:
+            if task is not None:
+                self._tasks.discard(task)
+
     async def start(self) -> int:
-        self._server = await asyncio.start_server(self._handle, self.listen_host, self.listen_port)
+        self._server = await asyncio.start_server(self._spawn, self.listen_host, self.listen_port)
         self.listen_port = self._server.sockets[0].getsockname()[1]
         return self.listen_port
 
@@ -72,6 +83,11 @@ class AuthRelay:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+            self._tasks.clear()
 
     async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:

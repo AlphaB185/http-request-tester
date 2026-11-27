@@ -1,0 +1,36 @@
+# Environnement Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Variables d'environnement / secrets
+.env
+.env.*
+!.env.example
+
+# Identifiants de proxy (ne jamais versionner)
+proxies.txt
+proxies*.txt
+*.proxies
+proxy-list*
+proxy_credentials*
+credentials*
+secrets*
+!examples/proxies.example.txt
+
+# Journaux et résultats de test
+logs/
+*.log
+exports/
+results/
+t_*.csv
+t_*.json
+
+# Divers
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

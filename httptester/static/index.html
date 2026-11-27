@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HTTP Request Tester</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>HTTP Request Tester</h1>
+  <span class="muted small">Requêtes HTTP réelles — aucun navigateur, aucun JavaScript exécuté</span>
+  <div class="spacer"></div>
+  <label class="small">Tests précédents
+    <select id="history"><option value="">—</option></select>
+  </label>
+</header>
+
+<main class="layout">
+  <!-- ============================ CONFIGURATION ============================ -->
+  <form id="config" class="panel config" autocomplete="off">
+    <section class="card">
+      <h2>1. Requête</h2>
+      <label>URL
+        <input id="url" type="url" required placeholder="https://exemple.com/chemin" list="example-urls">
+        <datalist id="example-urls"></datalist>
+      </label>
+      <div class="row">
+        <label>Méthode
+          <select id="method"><option>GET</option><option>HEAD</option></select>
+        </label>
+        <label>Délai max (s)
+          <input id="timeout" type="number" min="0.1" step="0.1" value="10">
+        </label>
+      </div>
+      <label>En-têtes <span class="muted small">(un par ligne : <code>Nom: valeur</code>)</span>
+        <textarea id="headers" rows="3" spellcheck="false" placeholder="User-Agent: mon-outil/1.0&#10;Accept: */*"></textarea>
+      </label>
+      <div class="row wrap">
+        <label class="check"><input id="follow" type="checkbox" checked> Suivre les redirections</label>
+        <label class="inline">max <input id="max-redirects" type="number" min="0" max="50" value="10" class="tiny"></label>
+      </div>
+      <details>
+        <summary>Options avancées</summary>
+        <label class="check"><input id="verify-tls" type="checkbox" checked> Vérifier les certificats TLS</label>
+        <label class="check"><input id="keep-alive" type="checkbox" checked> Réutiliser les connexions (keep-alive)</label>
+        <label>Taille de l'aperçu du corps (octets)
+          <input id="preview" type="number" min="0" max="65536" value="4096">
+        </label>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>2. Connexion</h2>
+      <div class="segmented" role="radiogroup">
+        <label><input type="radio" name="connection" value="direct" checked> Directe</label>
+        <label><input type="radio" name="connection" value="proxies"> Via proxys</label>
+      </div>
+      <div id="proxy-section" hidden>
+        <div class="row between">
+          <strong class="small">Proxys enregistrés</strong>
+          <span class="small">
+            <a href="#" id="proxy-all">tout cocher</a> · <a href="#" id="proxy-none">aucun</a> ·
+            <a href="#" id="proxy-clear" class="danger">tout supprimer</a>
+          </span>
+        </div>
+        <ul id="proxy-list" class="proxy-list"><li class="muted small">Aucun proxy.</li></ul>
+        <div class="row wrap">
+          <label>Plusieurs proxys
+            <select id="proxy-mode">
+              <option value="compare">Comparer : N requêtes via chaque proxy</option>
+              <option value="rotate">Répartir : N requêtes au total, en rotation</option>
+            </select>
+          </label>
+        </div>
+        <label class="check"><input id="include-direct" type="checkbox"> Ajouter la connexion directe comme référence</label>
+
+        <details>
+          <summary>Ajouter un proxy</summary>
+          <div class="row">
+            <label>Type
+              <select id="px-scheme">
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+                <option value="socks5">SOCKS5</option>
+                <option value="socks5h">SOCKS5h (DNS distant)</option>
+              </select>
+            </label>
+            <label>Libellé <input id="px-label" placeholder="optionnel"></label>
+          </div>
+          <div class="row">
+            <label class="grow">Hôte <input id="px-host" placeholder="127.0.0.1"></label>
+            <label>Port <input id="px-port" type="number" min="1" max="65535" class="small-num"></label>
+          </div>
+          <div class="row">
+            <label>Utilisateur <input id="px-user" autocomplete="off"></label>
+            <label>Mot de passe <input id="px-pass" type="password" autocomplete="new-password"></label>
+          </div>
+          <button type="button" id="px-add" class="btn">Ajouter</button>
+        </details>
+        <details>
+          <summary>Importer une liste</summary>
+          <p class="muted small">Une ligne par proxy : <code>socks5://user:pass@hôte:port</code>,
+            <code>hôte:port</code> ou <code>hôte:port:user:pass</code>. Le texte est masqué et effacé après import.</p>
+          <div class="row">
+            <label>Type par défaut
+              <select id="import-scheme">
+                <option value="http">HTTP</option><option value="https">HTTPS</option>
+                <option value="socks5">SOCKS5</option><option value="socks5h">SOCKS5h</option>
+              </select>
+            </label>
+            <label class="check"><input id="import-show" type="checkbox"> afficher le texte</label>
+          </div>
+          <textarea id="import-text" rows="3" class="masked" spellcheck="false"></textarea>
+          <div class="row">
+            <button type="button" id="import-btn" class="btn">Importer</button>
+            <label class="btn secondary file">Depuis un fichier…<input id="import-file" type="file" accept=".txt,.csv,text/plain" hidden></label>
+          </div>
+          <div id="import-result" class="small"></div>
+        </details>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. Charge</h2>
+      <div class="row">
+        <label>Requêtes
+          <input id="total" type="number" min="1" value="10">
+        </label>
+        <label>Simultanées max
+          <input id="concurrency" type="number" min="1" value="10">
+        </label>
+        <label>Req/s max
+          <input id="rps" type="number" min="0" step="any" value="0">
+        </label>
+      </div>
+      <p class="muted small hint">Req/s max : 0 = illimité. <span id="total-hint"></span></p>
+      <p class="muted small">À utiliser uniquement sur des services que vous possédez ou que vous êtes autorisé à tester.</p>
+    </section>
+
+    <div class="actions">
+      <button type="submit" id="start" class="btn primary">▶ Lancer le test</button>
+      <button type="button" id="stop" class="btn danger" disabled>■ Arrêter</button>
+      <button type="button" id="example" class="btn secondary" hidden>Charger l'exemple localhost</button>
+    </div>
+    <div id="form-error" class="error-box" hidden></div>
+  </form>
+
+  <!-- ============================== RÉSULTATS ============================== -->
+  <section class="panel results">
+    <div class="card">
+      <div class="row between wrap">
+        <div>
+          <span id="state-badge" class="badge idle">Aucun test</span>
+          <span id="test-title" class="small muted"></span>
+        </div>
+        <div class="small muted" id="test-id"></div>
+      </div>
+      <div class="progress"><div id="progress-bar"></div></div>
+      <div class="stats" id="stats"></div>
+    </div>
+
+    <div class="card">
+      <h2>Comparaison par connexion</h2>
+      <div class="table-wrap">
+        <table class="compare">
+          <thead><tr>
+            <th>Connexion</th><th class="num">Terminées</th><th class="num">2xx/3xx</th>
+            <th>Statuts HTTP</th><th>Sans réponse</th>
+            <th class="num">min</th><th class="num">moy</th><th class="num">p50</th><th class="num">p95</th><th class="num">max</th>
+          </tr></thead>
+          <tbody id="compare-body"><tr><td colspan="10" class="muted">—</td></tr></tbody>
+        </table>
+      </div>
+      <p class="muted small">Temps en millisecondes (requêtes ayant reçu une réponse). Cliquez une ligne pour filtrer.</p>
+    </div>
+
+    <div class="card">
+      <div class="row between wrap">
+        <h2>Tâches</h2>
+        <div class="row wrap filters">
+          <label class="inline">Connexion <select id="f-route"><option value="all">Toutes</option></select></label>
+          <label class="inline">Statut <select id="f-status"></select></label>
+          <button type="button" class="btn secondary" id="export-csv" disabled>Export CSV</button>
+          <button type="button" class="btn secondary" id="export-json" disabled>Export JSON</button>
+        </div>
+      </div>
+      <div class="small muted" id="table-info"></div>
+      <div class="table-wrap tasks-wrap">
+        <table class="tasks">
+          <thead><tr>
+            <th class="num">#</th><th>Connexion</th><th>Code</th><th class="num">Temps (ms)</th>
+            <th class="num">Taille</th><th>URL finale / cause</th>
+          </tr></thead>
+          <tbody id="tasks-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ============================== DÉTAIL ============================== -->
+<aside id="detail" class="detail" hidden>
+  <div class="detail-head">
+    <h2 id="detail-title">Tâche</h2>
+    <div>
+      <button type="button" class="btn secondary" id="detail-refresh">Rafraîchir</button>
+      <button type="button" class="btn secondary" id="detail-close" aria-label="Fermer">✕</button>
+    </div>
+  </div>
+  <div class="tabs" role="tablist">
+    <button type="button" data-tab="summary" class="active">Résumé</button>
+    <button type="button" data-tab="headers">En-têtes</button>
+    <button type="button" data-tab="redirects">Redirections</button>
+    <button type="button" data-tab="body">Corps</button>
+  </div>
+  <div id="detail-body" class="detail-body"></div>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

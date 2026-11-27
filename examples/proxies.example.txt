@@ -1,0 +1,10 @@
+# Exemple de fichier de proxys — copiez-le en proxies.txt (ignoré par git) et remplacez les valeurs.
+# Une ligne par proxy ; texte après un espace = libellé facultatif.
+# Formats acceptés :
+#   schéma://utilisateur:motdepasse@hôte:port   (schéma : http, https, socks5, socks5h)
+#   hôte:port
+#   hôte:port:utilisateur:motdepasse            (type par défaut : http)
+http://demo:demo-pass@127.0.0.1:8766 Démo-HTTP
+socks5://demo:demo-pass@127.0.0.1:8767 Démo-SOCKS5
+# socks5h://utilisateur:motdepasse@proxy.exemple.net:1080 Mon-proxy
+# 203.0.113.10:3128

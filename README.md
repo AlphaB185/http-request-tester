@@ -262,3 +262,58 @@ tests/                    tests pytest
 ```
 
 L'API est documentée sur http://127.0.0.1:8000/api/docs.
+
+## Mode navigateur (requêtes exécutées dans Chrome)
+
+Ajouté pour un cas que `httpx` ne peut pas couvrir : un endpoint qui refuse tout
+client non navigateur. Exemple mesuré sur Ticketmaster — le même proxy, la même
+URL :
+
+| Client | Réponse |
+| --- | --- |
+| `httpx` / `curl` (direct ou via proxy) | `403 {"response":"dynamic_block"}` |
+| `fetch()` exécuté dans Chrome (même proxy, même IP) | `200` + le vrai corps (`true` / `false`) |
+
+Ce n'est donc ni l'IP ni le proxy qui bloquent, mais la **signature TLS et
+l'empreinte du client**. D'où un second transport, qui laisse le navigateur
+faire la requête.
+
+### Comment ça marche
+
+1. `httptester.relay.AuthRelay` — petit proxy local qui ajoute
+   `Proxy-Authorization` pour un proxy amont authentifié (Chrome n'accepte pas
+   d'identifiants dans `--proxy-server`). `set_upstream()` permet de changer
+   d'IP sans redémarrer le navigateur.
+2. `httptester.browserfetch.ChromeBrowser` — lance Chrome avec un profil neuf
+   (ni cache ni historique), le relais comme proxy, et expose `fetch()` qui
+   exécute `fetch(url)` **dans la page** du site cible (même origine, cookies du
+   navigateur) via le protocole CDP. Le résultat porte `status`, `body`,
+   `elapsed` et un `verdict` booléen quand le corps est `true` / `false`.
+3. `httptester.rotation.SessionRotator` — change le jeton de session du proxy
+   (`…-sid-12345678-ttl-60` → nouveau `sid`) tous les N succès.
+4. `examples/browser_batch.py` — teste une liste d'URL par lot, reprend après
+   interruption (les codes déjà tranchés sont relus dans le CSV), écrit un CSV
+   `code;verdict;navigateur;durée` et un fichier des seuls `true`.
+
+```bash
+python examples/browser_batch.py     --links liens.txt --proxy-file proxys.txt     --browsers 4 --per-ip 5 --limit 1000     --out resultats.csv --true-out true.txt -v
+```
+
+### Limites mesurées (à connaître avant de lancer 5 000 URL)
+
+- **5 requêtes par IP** puis `403 {"response":"block"}` — le quota est par IP,
+  pas par navigateur ni par profil.
+- Sur un pool résidentiel public, **~85 % des IP tirées sont déjà grillées** :
+  chaque rotation coûte une requête pour rien. Débit utile observé : ~0,3
+  réponse valide/seconde avec 7 navigateurs.
+- Après quelques centaines de requêtes, le site peut renvoyer une vraie
+  **`500 ERROR`** à *toutes* les IP, y compris inédites : ce n'est plus un
+  blocage, c'est le service qui tombe. Dans ce cas il faut espacer, changer de
+  plage d'IP, ou attendre.
+- Un navigateur tête-à-tête coûte ~0,8 Go de RAM ; sur une machine de 12 Go,
+  **7 à 9 Chrome** est le plafond réaliste (au-delà : `WinError 1455`, fichier
+  d'échange saturé).
+- Le mode `--headless` est détecté par les WAF et renvoie la page de blocage :
+  garder un Chrome fenêtré.
+
+Tests : `python -m pytest tests/test_browser_transport.py` (aucun réseau requis).

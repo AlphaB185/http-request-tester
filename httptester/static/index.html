@@ -20,11 +20,17 @@
   <!-- ============================ CONFIGURATION ============================ -->
   <form id="config" class="panel config" autocomplete="off">
     <section class="card">
-      <h2>1. Requête</h2>
-      <label>URL
-        <input id="url" type="url" required placeholder="https://exemple.com/chemin" list="example-urls">
+      <h2>1. Scénario</h2>
+      <label>URL 1 — initialisation de la session
+        <input id="url" type="url" required placeholder="https://exemple.com/login" list="example-urls">
         <datalist id="example-urls"></datalist>
       </label>
+      <label>URL 2 — requête vérifiée <span class="muted small">(facultative)</span>
+        <input id="url2" type="url" placeholder="https://exemple.com/api/statut" list="example-urls">
+      </label>
+      <p class="muted small">Chaque tâche a sa propre session : l'URL 1 est appelée d'abord, les cookies reçus
+        (redirections comprises) sont conservés, puis l'URL 2 est appelée avec la même session et le même proxy.
+        Sans URL 2, une seule requête par tâche.</p>
       <div class="row">
         <label>Méthode
           <select id="method"><option>GET</option><option>HEAD</option></select>
@@ -51,7 +57,21 @@
     </section>
 
     <section class="card">
-      <h2>2. Connexion</h2>
+      <h2>2. Critère de réussite</h2>
+      <p class="muted small">Appliqué à la réponse de l'URL 2 (ou de l'URL 1 s'il n'y en a qu'une).
+        Chaque tâche renvoie <b>true</b> ou <b>false</b> ; une erreur réseau donne <b>false</b>.</p>
+      <label>Statuts HTTP acceptés
+        <input id="success-status" value="2xx" placeholder="2xx · 200,204 · 200-299 · 2xx,3xx">
+      </label>
+      <label>Valeur JSON attendue <span class="muted small">(facultative)</span>
+        <textarea id="success-json" rows="2" spellcheck="false" placeholder='{"success": true}'></textarea>
+      </label>
+      <p class="muted small">Correspondance partielle : chaque clé indiquée doit être présente avec la même valeur
+        (les autres clés de la réponse sont ignorées).</p>
+    </section>
+
+    <section class="card">
+      <h2>3. Connexion</h2>
       <div class="segmented" role="radiogroup">
         <label><input type="radio" name="connection" value="direct" checked> Directe</label>
         <label><input type="radio" name="connection" value="proxies"> Via proxys</label>
@@ -122,9 +142,9 @@
     </section>
 
     <section class="card">
-      <h2>3. Charge</h2>
+      <h2>4. Charge</h2>
       <div class="row">
-        <label>Requêtes
+        <label>Tâches
           <input id="total" type="number" min="1" value="10">
         </label>
         <label>Simultanées max
@@ -134,7 +154,7 @@
           <input id="rps" type="number" min="0" step="any" value="0">
         </label>
       </div>
-      <p class="muted small hint">Req/s max : 0 = illimité. <span id="total-hint"></span></p>
+      <p class="muted small hint">Req/s max : requêtes HTTP par seconde, 0 = illimité. <span id="total-hint"></span></p>
       <p class="muted small">À utiliser uniquement sur des services que vous possédez ou que vous êtes autorisé à tester.</p>
     </section>
 
@@ -165,14 +185,15 @@
       <div class="table-wrap">
         <table class="compare">
           <thead><tr>
-            <th>Connexion</th><th class="num">Terminées</th><th class="num">2xx/3xx</th>
-            <th>Statuts HTTP</th><th>Sans réponse</th>
+            <th>Connexion</th><th class="num">Terminées</th><th class="num">true</th><th class="num">false</th>
+            <th class="num">% true</th><th title="Statuts de la dernière étape">Statuts HTTP</th><th>Sans réponse</th>
             <th class="num">min</th><th class="num">moy</th><th class="num">p50</th><th class="num">p95</th><th class="num">max</th>
           </tr></thead>
-          <tbody id="compare-body"><tr><td colspan="10" class="muted">—</td></tr></tbody>
+          <tbody id="compare-body"><tr><td colspan="12" class="muted">—</td></tr></tbody>
         </table>
       </div>
-      <p class="muted small">Temps en millisecondes (requêtes ayant reçu une réponse). Cliquez une ligne pour filtrer.</p>
+      <p class="muted small">Temps en millisecondes, durée totale de la tâche (toutes étapes), pour les tâches
+        ayant reçu une réponse. Cliquez une ligne pour filtrer.</p>
     </div>
 
     <div class="card">
@@ -189,8 +210,8 @@
       <div class="table-wrap tasks-wrap">
         <table class="tasks">
           <thead><tr>
-            <th class="num">#</th><th>Connexion</th><th>Code</th><th class="num">Temps (ms)</th>
-            <th class="num">Taille</th><th>URL finale / cause</th>
+            <th class="num">#</th><th>Connexion</th><th>Résultat</th><th>Code(s)</th><th class="num">Temps (ms)</th>
+            <th class="num">Taille</th><th>URL finale / raison</th>
           </tr></thead>
           <tbody id="tasks-body"></tbody>
         </table>

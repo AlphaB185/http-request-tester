@@ -42,6 +42,13 @@ INDEX = """<!doctype html><meta charset="utf-8"><title>Serveur de démo</title>
 <li><a href="/ip">/ip</a> — adresse vue par le serveur</li>
 <li><a href="/large?kb=500">/large?kb=500</a> — gros corps</li>
 <li><a href="/drop">/drop</a> — ferme la connexion sans répondre</li>
+<li><a href="/cookie/set">/cookie/set</a> — pose le cookie <code>demo_session</code>
+  (options : <code>?redirect=/ok</code> pose le cookie sur une redirection 302, <code>&amp;path=/prive</code>,
+  <code>&amp;secure=1</code>, <code>&amp;unique=1</code> nom de cookie unique, <code>&amp;name=…</code>)</li>
+<li><a href="/cookie/check">/cookie/check</a> — 200 + <code>{"success": true}</code> seulement si le cookie
+  <code>demo_session</code> émis par ce serveur est reçu, sinon 200 + <code>{"success": false}</code></li>
+<li><a href="/cookie/count">/cookie/count</a> — <code>{"success": true}</code> si exactement un cookie
+  <code>demo_session*</code> est reçu (vérifie l'isolement des sessions)</li>
 </ul>
 <script>document.body.append("Ce script n'est jamais exécuté par le testeur.")</script>
 """
@@ -70,6 +77,24 @@ def _parse_head(head: bytes) -> tuple[str, str, str, list[tuple[str, str]]]:
             k, v = line.split(":", 1)
             headers.append((k.strip(), v.strip()))
     return method, target, version, headers
+
+
+ISSUED_COOKIES: dict[str, str] = {}  # valeur -> nom (bornée)
+
+
+def _request_cookies(headers) -> dict[str, str]:
+    jar: dict[str, str] = {}
+    for k, v in headers:
+        if k.lower() == "cookie":
+            for part in v.split(";"):
+                name, _, value = part.strip().partition("=")
+                if name:
+                    jar[name] = value
+    return jar
+
+
+def _json(code: int, body: dict, extra: dict | None = None) -> tuple[int, dict, bytes]:
+    return code, {"Content-Type": "application/json", **(extra or {})}, json.dumps(body).encode()
 
 
 async def _route(method: str, target: str, headers, peer) -> tuple[int, dict, bytes] | None:
@@ -113,6 +138,30 @@ async def _route(method: str, target: str, headers, peer) -> tuple[int, dict, by
         return 200, {"Content-Type": "text/plain"}, (b"0123456789abcdef" * 64) * kb
     if path == "/drop":
         return None
+    if path == "/cookie/set":
+        name = q.get("name", "demo_session")
+        if q.get("unique") == "1":
+            name = f"{name}_{random.getrandbits(48):012x}"
+        value = q.get("value") or f"{random.getrandbits(128):032x}"
+        if len(ISSUED_COOKIES) > 200_000:
+            ISSUED_COOKIES.clear()
+        ISSUED_COOKIES[value] = name
+        cookie = f"{name}={value}; Path={q.get('path', '/')}; HttpOnly; SameSite=Lax"
+        if q.get("secure") == "1":
+            cookie += "; Secure"
+        if q.get("redirect"):
+            return 302, {"Set-Cookie": cookie, "Location": q["redirect"], "Content-Type": "text/plain"}, b"cookie pose\n"
+        return _json(200, {"cookie_set": name}, {"Set-Cookie": cookie})
+    if path == "/cookie/check":
+        name = q.get("name", "demo_session")
+        received = _request_cookies(headers)
+        value = received.get(name)
+        ok = value is not None and ISSUED_COOKIES.get(value) == name
+        return _json(200, {"success": ok, "received": sorted(received)})
+    if path == "/cookie/count":
+        prefix = q.get("prefix", "demo_session")
+        names = [n for n in _request_cookies(headers) if n.startswith(prefix)]
+        return _json(200, {"success": len(names) == 1, "count": len(names)})
     return 404, {"Content-Type": "text/plain"}, b"introuvable\n"
 
 

@@ -82,7 +82,10 @@ def main() -> None:
         for p in (demo_http, demo_socks, demo_bad):
             store.add(p)
         example = {
-            "url": f"http://127.0.0.1:{t}/random",
+            "url": f"http://127.0.0.1:{t}/cookie/set",
+            "url2": f"http://127.0.0.1:{t}/cookie/check",
+            "success_status": "2xx",
+            "success_json": '{"success": true}',
             "method": "GET",
             "headers": [["User-Agent", "http-request-tester/1.0"], ["Accept", "*/*"]],
             "follow_redirects": True,
@@ -95,6 +98,11 @@ def main() -> None:
             "include_direct": True,
             "proxy_ids": [demo_http.id, demo_socks.id, demo_bad.id],
             "other_urls": [
+                f"http://127.0.0.1:{t}/random",
+                f"http://127.0.0.1:{t}/ok",
+                f"http://127.0.0.1:{t}/cookie/set?redirect=/ok",
+                f"http://127.0.0.1:{t}/cookie/set?secure=1",
+                f"http://127.0.0.1:{t}/cookie/check",
                 f"http://127.0.0.1:{t}/redirect/3",
                 f"http://127.0.0.1:{t}/headers",
                 f"http://127.0.0.1:{t}/slow?ms=1500",

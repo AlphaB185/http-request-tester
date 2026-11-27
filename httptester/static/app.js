@@ -192,7 +192,7 @@ document.querySelectorAll('input[name="connection"]').forEach((r) =>
     updateTotalHint();
   })
 );
-["#proxy-mode", "#include-direct", "#total"].forEach((s) => $(s).addEventListener("input", updateTotalHint));
+["#proxy-mode", "#include-direct", "#total", "#url2"].forEach((s) => $(s).addEventListener("input", updateTotalHint));
 
 function routeCount() {
   if (connectionMode() === "direct") return 1;
@@ -202,9 +202,13 @@ function updateTotalHint() {
   const n = routeCount();
   const total = Number($("#total").value) || 0;
   const compare = $("#proxy-mode").value === "compare" && n > 1;
-  $("#total-hint").textContent = compare
-    ? `Total : ${total} × ${n} connexions = ${total * n} requêtes.`
-    : n > 1 ? `Les ${total} requêtes sont réparties sur ${n} connexions.` : "";
+  const tasks = compare ? total * n : total;
+  const perTask = $("#url2").value.trim() ? 2 : 1;
+  let text = compare
+    ? `Total : ${total} × ${n} connexions = ${tasks} tâches`
+    : n > 1 ? `${total} tâches réparties sur ${n} connexions` : `${tasks} tâche(s)`;
+  text += perTask === 2 ? `, soit ${tasks * 2} requêtes HTTP (2 par tâche).` : ", 1 requête HTTP par tâche.";
+  $("#total-hint").textContent = text;
 }
 
 function parseHeaders(text) {
@@ -226,8 +230,19 @@ function showError(msg) {
 }
 
 function readForm() {
+  const jsonText = $("#success-json").value.trim();
+  if (jsonText) {
+    try {
+      JSON.parse(jsonText);
+    } catch (err) {
+      throw new Error(`Valeur JSON attendue invalide : ${err.message}`);
+    }
+  }
   return {
     url: $("#url").value.trim(),
+    url2: $("#url2").value.trim() || null,
+    success_status: $("#success-status").value.trim() || "2xx",
+    success_json: jsonText || null,
     method: $("#method").value,
     headers: parseHeaders($("#headers").value),
     follow_redirects: $("#follow").checked,
@@ -273,6 +288,10 @@ function applyExample() {
   const ex = S.info && S.info.example;
   if (!ex) return;
   $("#url").value = ex.url;
+  $("#url2").value = ex.url2 || "";
+  $("#success-status").value = ex.success_status || "2xx";
+  $("#success-json").value = ex.success_json || "";
+  updateTotalHint();
   $("#method").value = ex.method;
   $("#headers").value = ex.headers.map(([k, v]) => `${k}: ${v}`).join("\n");
   $("#follow").checked = ex.follow_redirects;
@@ -301,7 +320,9 @@ function openTest(run) {
     '<option value="all">Toutes</option>' +
     run.routes.map((r) => `<option value="${esc(r.id)}">${esc(r.label)}</option>`).join("");
   $("#f-status").value = "all";
-  $("#test-title").textContent = `${run.config.method} ${run.config.url}`;
+  $("#test-title").textContent =
+    `${run.config.method} ${run.config.url}` + (run.config.url2 ? ` → ${run.config.url2}` : "") +
+    ` · critère : ${run.criterion || ""}`;
   $("#test-id").textContent = run.id;
   $("#export-csv").disabled = $("#export-json").disabled = false;
   $("#history").value = run.id;
@@ -364,6 +385,8 @@ function renderStats() {
   const pct = s.planned ? Math.min(100, (100 * (s.completed + s.cancelled + s.not_started)) / s.planned) : 0;
   $("#progress-bar").style.width = `${pct}%`;
   const items = [
+    [s.true, "true"],
+    [s.false, "false"],
     [s.planned, "prévues"],
     [s.completed, "terminées"],
     [s.running, "en cours"],
@@ -371,10 +394,12 @@ function renderStats() {
     [s.responses, "réponses HTTP"],
     [s.errors, "sans réponse"],
     ...(s.cancelled ? [[s.cancelled, "annulées (arrêt)"]] : []),
-    [s.actual_rps, "req/s réelles"],
+    [s.actual_rps, "tâches/s réelles"],
     [`${s.duration_s} s`, "durée"],
   ];
-  $("#stats").innerHTML = items.map(([v, l]) => `<div class="stat"><b>${esc(v)}</b><span>${l}</span></div>`).join("");
+  $("#stats").innerHTML = items
+    .map(([v, l]) => `<div class="stat ${l === "true" ? "stat-true" : l === "false" ? "stat-false" : ""}"><b>${esc(v)}</b><span>${l}</span></div>`)
+    .join("");
 }
 
 function renderCompare() {
@@ -386,13 +411,20 @@ function renderCompare() {
           const codes = Object.entries(r.status_codes)
             .map(([c, n]) => `<span class="chip code c${c[0]}" title="${n} × ${c}">${c}×${n}</span>`)
             .join("");
-          const errs = Object.entries(r.error_types)
+          let errs = Object.entries(r.error_types)
             .map(([k, v]) => `<span class="chip code cerr" title="${esc(v.label)}">${esc(k)}×${v.count}</span>`)
             .join("");
+          if (S.test && S.test.config.url2 && Object.keys(r.failed_steps || {}).length) {
+            errs += Object.entries(r.failed_steps)
+              .map(([k, n]) => `<span class="chip code crun" title="Échecs réseau à l'étape ${k}">étape ${k}×${n}</span>`)
+              .join("");
+          }
           const l = r.latency_ms;
           return `<tr data-route="${esc(r.route_id)}" class="${selected === r.route_id ? "selected" : ""}">
             <td class="mono label-cell" title="${esc(r.label)}">${esc(r.label)}</td>
             <td class="num">${r.completed}${r.cancelled ? ` <span class="muted">(+${r.cancelled} ann.)</span>` : ""}</td>
+            <td class="num"><b class="ok-text">${r.true}</b></td>
+            <td class="num"><b class="bad-text">${r.false}</b></td>
             <td class="num">${r.success_rate === null ? "–" : r.success_rate + " %"}</td>
             <td class="chips">${codes || '<span class="muted">–</span>'}</td>
             <td class="chips">${errs || '<span class="muted">–</span>'}</td>
@@ -401,7 +433,7 @@ function renderCompare() {
           </tr>`;
         })
         .join("")
-    : '<tr><td colspan="10" class="muted">—</td></tr>';
+    : '<tr><td colspan="12" class="muted">—</td></tr>';
 }
 $("#compare-body").addEventListener("click", (e) => {
   const tr = e.target.closest("tr[data-route]");
@@ -421,7 +453,11 @@ function renderStatusFilter() {
     Object.entries(r.error_types).forEach(([k, v]) => errs.set(k, v.label));
   }
   const opts = [
-    ["all", "Tous"], ["2xx", "2xx succès"], ["3xx", "3xx redirection"], ["4xx", "4xx erreur client"],
+    ["all", "Tous"], ["true", "Résultat true"], ["false", "Résultat false"],
+    ...(S.test && S.test.config.url2
+      ? [["step1", "Échec réseau à l'étape 1"], ["step2", "Échec réseau à l'étape 2"]]
+      : []),
+    ["2xx", "2xx succès"], ["3xx", "3xx redirection"], ["4xx", "4xx erreur client"],
     ["5xx", "5xx erreur serveur"], ["response", "Avec réponse HTTP"], ["error", "Sans réponse (erreur)"],
     ["running", "En cours"],
     ...[...codes].sort().map((c) => [c, `Code ${c}`]),
@@ -444,6 +480,8 @@ function statusMatches(t, f) {
   if (/^\dxx$/.test(f)) return code !== null && code !== undefined && String(code)[0] === f[0];
   if (/^\d+$/.test(f)) return code === Number(f);
   if (f.startsWith("err:")) return t.error_type === f.slice(4);
+  if (f === "true" || f === "false") return t.success === (f === "true");
+  if (f === "step1" || f === "step2") return t.failed_step === Number(f.slice(-1));
   return true;
 }
 
@@ -461,22 +499,32 @@ function renderTasks() {
     : "";
   $("#tasks-body").innerHTML = shown
     .map((t) => {
-      const code =
-        t.state === "running" ? "…" : t.status_code ?? (t.state === "cancelled" ? "annulée" : "ERR");
-      const tail =
-        t.status_code !== null && t.status_code !== undefined
-          ? `${esc(t.final_url)}${t.redirect_count ? ` <span class="muted">(${t.redirect_count} redir.)</span>` : ""}` +
-            (t.error_label ? ` <span class="danger">${esc(t.error_label)}</span>` : "")
-          : t.state === "running"
-          ? '<span class="muted">en cours…</span>'
-          : `<span class="danger">${esc(t.error_label || t.error_type)}</span>`;
+      const twoSteps = S.test && S.test.config.url2;
+      const fmtCode = (c, failed) => (c ?? (failed ? "ERR" : "–"));
+      let code;
+      if (t.state === "running") code = "…";
+      else if (t.state === "cancelled") code = "annulée";
+      else if (twoSteps) {
+        code = `${fmtCode(t.step1_status_code, t.failed_step === 1)} → ` +
+          (t.failed_step === 1 ? "—" : fmtCode(t.status_code, t.failed_step === 2));
+      } else code = fmtCode(t.status_code, true);
+      const result =
+        t.success === true ? '<span class="code c2">true</span>'
+        : t.success === false ? '<span class="code cerr">false</span>'
+        : '<span class="code crun">…</span>';
+      let tail;
+      if (t.state === "running") tail = '<span class="muted">en cours…</span>';
+      else if (t.state === "error" || t.state === "cancelled") tail = `<span class="danger">${esc(t.error_label || t.error_type)}</span>`;
+      else if (t.success === false) tail = `<span class="warn-text">${esc(t.success_reason)}</span> <span class="muted">· ${esc(t.final_url)}</span>`;
+      else tail = `${esc(t.final_url)}${t.redirect_count ? ` <span class="muted">(${t.redirect_count} redir.)</span>` : ""}`;
       return `<tr data-id="${t.id}" class="${S.selectedTask === t.id ? "selected" : ""}">
         <td class="num">${t.id}</td>
         <td class="mono" title="${esc(t.proxy)}">${esc(t.proxy)}</td>
+        <td>${result}</td>
         <td><span class="code ${codeClass(t)}">${esc(code)}</span></td>
         <td class="num">${t.state === "running" ? "…" : fmtMs(t.elapsed_ms)}</td>
         <td class="num">${fmtBytes(t.body_bytes)}</td>
-        <td class="url">${tail}</td>
+        <td class="url" title="${esc(t.success_reason || "")}">${tail}</td>
       </tr>`;
     })
     .join("");
@@ -533,70 +581,123 @@ function headerTable(list) {
   return `<table class="hdr">${list.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`).join("")}</table>`;
 }
 
+function cookieList(names) {
+  return names && names.length
+    ? names.map((n) => `<code>${esc(n)}</code>`).join(" ")
+    : '<span class="muted">aucun</span>';
+}
+
+function stepTitle(st, count) {
+  if (count < 2) return "";
+  const role = st.step === 1 ? "initialisation de la session" : "requête vérifiée";
+  return `<h3 class="step-title">Étape ${st.step} — ${role}<br><span class="mono small muted">${esc(st.url)}</span></h3>`;
+}
+
 function renderDetail() {
   const t = S.detailData;
   if (!t) return;
-  $("#detail-title").textContent = `Tâche #${t.id ?? ""} — ${t.status_code ?? (t.state === "running" ? "en cours" : "sans réponse")}`;
+  const steps = t.steps && t.steps.length ? t.steps : [t];
+  const n = steps.length;
+  const verdict = t.success === true ? "true" : t.success === false ? "false" : t.state === "running" ? "en cours" : "—";
+  $("#detail-title").textContent = `Tâche #${t.id ?? ""} — ${verdict}`;
   const body = $("#detail-body");
   const tab = S.detailTab;
   if (tab === "summary") {
+    let html = "";
+    if (t.success !== null && t.success !== undefined) {
+      html += `<div class="verdict ${t.success ? "verdict-true" : "verdict-false"}">
+        <b>${t.success ? "true" : "false"}</b> — ${esc(t.success_reason)}
+        ${t.failed_step ? `<br><span class="small">Étape en échec : <b>${t.failed_step}</b> (${esc(t.error_type)})</span>` : ""}
+      </div>`;
+    }
+    if (t.note) html += `<div class="note">${esc(t.note)}</div>`;
+    if (t.error_detail) {
+      html += `<div class="error-box"><b>${esc(t.error_label)}</b><br><span class="mono small">${esc(t.error_detail)}</span></div><br>`;
+    }
     const rows = [
       ["Connexion", t.proxy],
-      ["Requête", `${t.method} ${t.url}`],
-      ["État", t.state],
-      ["Code HTTP", t.status_code !== null && t.status_code !== undefined ? `${t.status_code} ${t.reason || ""}` : "—"],
-      ["Version HTTP", t.http_version],
-      ["Temps total", t.elapsed_ms !== null ? `${fmtMs(t.elapsed_ms)} ms` : "—"],
-      ["Premier octet (en-têtes)", t.ttfb_ms !== null ? `${fmtMs(t.ttfb_ms)} ms` : "—"],
-      ["URL finale", t.final_url],
-      ["Redirections suivies", t.redirect_count],
-      ["Type de contenu", t.content_type],
-      ["Taille du corps", t.body_bytes !== null ? `${fmtBytes(t.body_bytes)}${t.body_truncated ? " (lecture limitée)" : ""}` : "—"],
+      ["Critère", S.test && S.test.criterion],
+      ["Durée totale", t.elapsed_ms !== null && t.elapsed_ms !== undefined ? `${fmtMs(t.elapsed_ms)} ms` : "—"],
       ["Démarrée à", t.started_at ? new Date(t.started_at * 1000).toLocaleTimeString("fr-FR", { hour12: false }) + "." + String(Math.floor((t.started_at % 1) * 1000)).padStart(3, "0") : "—"],
     ];
-    let html = "";
-    if (t.note) html += `<div class="note">${esc(t.note)}</div>`;
-    if (t.error_type) {
-      html += `<div class="error-box"><b>${esc(t.error_label)}</b> <span class="mono">[${esc(t.error_type)}]</span>` +
-        (t.error_detail ? `<br><span class="mono small">${esc(t.error_detail)}</span>` : "") + "</div><br>";
-    }
     html += `<dl class="kv">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v ?? "—")}</dd>`).join("")}</dl>`;
+    html += `<h2>${n > 1 ? "Étapes" : "Requête"}</h2><div class="table-wrap"><table class="steps">
+      <thead><tr><th>#</th><th>Requête</th><th>Code</th><th class="num">Temps</th><th>Cookies envoyés</th><th>Cookies reçus</th></tr></thead><tbody>`;
+    for (const st of steps) {
+      const code = st.status_code !== null && st.status_code !== undefined
+        ? `<span class="code c${String(st.status_code)[0]}">${st.status_code}</span> ${esc(st.reason || "")}`
+        : st.error_type ? `<span class="code cerr">ERR</span> <span class="danger">${esc(st.error_label)}</span>` : "…";
+      const sent = [...new Set([...(st.cookies_sent || []), ...(st.cookies_sent_final || [])])];
+      html += `<tr><td>${st.step ?? 1}</td>
+        <td class="mono wrap">${esc(t.method)} ${esc(st.url)}${st.final_url && st.final_url !== st.url ? `<br><span class="muted">→ ${esc(st.final_url)}</span>` : ""}</td>
+        <td>${code}</td><td class="num">${fmtMs(st.elapsed_ms)} ms</td>
+        <td>${cookieList(sent)}</td><td>${cookieList(st.cookies_set)}</td></tr>`;
+    }
+    if (n === 1 && S.test && S.test.config.url2 && t.failed_step === 1) {
+      html += `<tr><td>2</td><td class="mono wrap">${esc(S.test.config.url2)}</td><td colspan="4" class="muted">non exécutée (étape 1 en échec)</td></tr>`;
+    }
+    html += "</tbody></table></div>";
+    const jar = t.cookies || [];
+    html += `<h2>Cookies de la session</h2>`;
+    html += jar.length
+      ? `<div class="table-wrap"><table class="steps"><thead><tr><th>Nom</th><th>Domaine</th><th>Chemin</th><th>Secure</th><th>HttpOnly</th><th>Valeur</th></tr></thead><tbody>${jar
+          .map((c) => `<tr><td class="mono">${esc(c.name)}</td><td class="mono">${esc(c.domain)}</td><td class="mono">${esc(c.path)}</td>
+            <td>${c.secure ? "oui" : "non"}</td><td>${c.http_only ? "oui" : "non"}</td><td class="muted">masquée</td></tr>`)
+          .join("")}</tbody></table></div>
+        <p class="muted small">Le client envoie un cookie seulement si le domaine, le chemin et l'attribut Secure
+          (HTTPS uniquement) correspondent à la requête.</p>`
+      : '<p class="muted">Aucun cookie reçu.</p>';
     body.innerHTML = html;
   } else if (tab === "headers") {
-    let html = `<h2>En-têtes de réponse</h2>${headerTable(t.response_headers)}<br>`;
-    html += `<h2>En-têtes envoyés (1re requête)</h2>${headerTable(t.request_headers)}`;
-    if (t.final_request_headers) html += `<br><h2>En-têtes envoyés (dernière requête)</h2>${headerTable(t.final_request_headers)}`;
-    body.innerHTML = html;
+    body.innerHTML = steps
+      .map((st) => {
+        let html = stepTitle(st, n);
+        html += `<h2>En-têtes de réponse</h2>${headerTable(st.response_headers)}<br>`;
+        html += `<h2>En-têtes envoyés (1re requête)</h2>${headerTable(st.request_headers)}`;
+        if (st.final_request_headers) html += `<br><h2>En-têtes envoyés (dernière requête)</h2>${headerTable(st.final_request_headers)}`;
+        return html;
+      })
+      .join("<hr>") + '<p class="muted small">Valeurs des cookies masquées (••••).</p>';
   } else if (tab === "redirects") {
-    const chain = t.redirects || [];
-    if (!chain.length) {
-      body.innerHTML = '<p class="muted">Aucune redirection.</p>' +
-        (t.final_url ? `<p>URL finale : <span class="mono">${esc(t.final_url)}</span></p>` : "");
-    } else {
-      body.innerHTML = `<ol class="chain">${chain
-        .map(
-          (h, i) => `<li><span class="code c${String(h.status_code)[0]}">${h.status_code}</span>
-            <span class="mono">${esc(h.url)}</span><br>
-            <span class="muted small">→ Location : </span><span class="mono">${esc(h.location)}</span>
-            ${h.followed ? "" : ' <b class="danger small">(non suivie)</b>'}</li>`
-        )
-        .join("")}${
-        t.final_url && chain.some((h) => h.followed)
-          ? `<li><span class="code ${codeClass(t)}">${esc(t.status_code)}</span> <span class="mono">${esc(t.final_url)}</span> <span class="muted small">(final)</span></li>`
-          : ""
-      }</ol>`;
-    }
+    body.innerHTML = steps
+      .map((st) => {
+        const chain = st.redirects || [];
+        let html = stepTitle(st, n);
+        if (!chain.length) {
+          return html + '<p class="muted">Aucune redirection.</p>' +
+            (st.final_url ? `<p>URL finale : <span class="mono">${esc(st.final_url)}</span></p>` : "");
+        }
+        html += `<ol class="chain">${chain
+          .map(
+            (h) => `<li><span class="code c${String(h.status_code)[0]}">${h.status_code}</span>
+              <span class="mono">${esc(h.url)}</span><br>
+              <span class="muted small">→ Location : </span><span class="mono">${esc(h.location)}</span>
+              ${h.followed ? "" : ' <b class="danger small">(non suivie)</b>'}
+              <br><span class="muted small">cookies envoyés : </span>${cookieList(h.cookies_sent)}
+              <span class="muted small"> · reçus : </span>${cookieList(h.cookies_set)}</li>`
+          )
+          .join("")}${
+          st.final_url && chain.some((h) => h.followed)
+            ? `<li><span class="code ${codeClass(st)}">${esc(st.status_code)}</span> <span class="mono">${esc(st.final_url)}</span> <span class="muted small">(final)</span></li>`
+            : ""
+        }</ol>`;
+        return html;
+      })
+      .join("<hr>");
   } else if (tab === "body") {
-    if (t.method === "HEAD") {
-      body.innerHTML = '<p class="muted">Requête HEAD : le serveur ne renvoie pas de corps.</p>';
-    } else if (t.body_preview === null || t.body_preview === undefined) {
-      body.innerHTML = '<p class="muted">Aucun corps reçu.</p>';
-    } else {
-      const info = `${fmtBytes(t.body_bytes)} reçus · aperçu des ${t.body_preview.length} premiers caractères` +
-        (t.body_binary ? " · contenu binaire probable" : "");
-      body.innerHTML = `<p class="muted small">${esc(info)} — affiché comme texte brut, rien n'est exécuté.</p><pre class="box"></pre>`;
-      body.querySelector("pre").textContent = t.body_preview;
-    }
+    body.innerHTML = steps
+      .map((st, i) => {
+        let html = stepTitle(st, n);
+        if (t.method === "HEAD") return html + '<p class="muted">Requête HEAD : le serveur ne renvoie pas de corps.</p>';
+        if (st.body_preview === null || st.body_preview === undefined) return html + '<p class="muted">Aucun corps reçu.</p>';
+        const info = `${fmtBytes(st.body_bytes)} reçus · aperçu des ${st.body_preview.length} premiers caractères` +
+          (st.body_binary ? " · contenu binaire probable" : "");
+        return html + `<p class="muted small">${esc(info)} — texte brut, rien n'est exécuté ; valeurs de cookies masquées.</p><pre class="box" data-step="${i}"></pre>`;
+      })
+      .join("<hr>");
+    body.querySelectorAll("pre[data-step]").forEach((pre) => {
+      pre.textContent = steps[Number(pre.dataset.step)].body_preview;
+    });
   }
 }
 
@@ -611,7 +712,8 @@ async function loadHistory() {
       list
         .map((r) => {
           const d = new Date(r.created_at * 1000).toLocaleTimeString("fr-FR", { hour12: false });
-          return `<option value="${esc(r.id)}">${d} · ${esc(r.config.method)} ${esc(r.config.url)} · ${esc(STATE_LABELS[r.state] || r.state)}</option>`;
+          const urls = esc(r.config.url) + (r.config.url2 ? ` → ${esc(r.config.url2)}` : "");
+          return `<option value="${esc(r.id)}">${d} · ${esc(r.config.method)} ${urls} · ${esc(STATE_LABELS[r.state] || r.state)}</option>`;
         })
         .join("");
     sel.value = current;

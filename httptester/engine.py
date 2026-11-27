@@ -21,6 +21,7 @@ from typing import Any, Iterator
 import certifi
 import httpx
 
+from .criteria import SuccessCriterion
 from .errors import ERROR_LABELS, classify
 from .proxies import Proxy
 from .redact import MASK, redact
@@ -51,6 +52,11 @@ class TestConfig:
     include_direct: bool = False
     body_preview_bytes: int = 4096
     max_body_bytes: int = 5 * 1024 * 1024
+    # Scénario en deux étapes : `url` initialise la session, `url2` est la requête vérifiée.
+    url2: str | None = None
+    # Critère de réussite appliqué à la réponse de la dernière étape.
+    success_status: str = "2xx"
+    success_json: str | None = None  # texte JSON, ex. '{"success": true}'
 
     def public(self) -> dict:
         data = asdict(self)
@@ -74,7 +80,39 @@ class Route:
 
 
 def _mask_header(name: str, value: str) -> str:
-    return MASK if name.lower() in SENSITIVE_REQUEST_HEADERS else value
+    """Masque les secrets d'un en-tête : identifiants proxy et valeurs de cookies."""
+    lname = name.lower()
+    if lname in SENSITIVE_REQUEST_HEADERS:
+        return MASK
+    if lname == "cookie":
+        return "; ".join(f"{n}={MASK}" for n in cookie_names(value))
+    if lname == "set-cookie":
+        first, sep, rest = value.partition(";")
+        return f"{first.split('=', 1)[0].strip()}={MASK}{sep}{rest}"
+    return value
+
+
+def cookie_names(cookie_header: str | None) -> list[str]:
+    """Noms des cookies d'un en-tête `Cookie` (jamais les valeurs)."""
+    if not cookie_header:
+        return []
+    return [part.split("=", 1)[0].strip() for part in cookie_header.split(";") if part.strip()]
+
+
+def _set_cookie_parts(raw: str) -> tuple[str, str]:
+    first = raw.split(";", 1)[0]
+    name, _, value = first.partition("=")
+    return name.strip(), value.strip()
+
+
+def scrub_cookie_values(text: str | None, values: set[str]) -> str | None:
+    """Retire les valeurs de cookies connues d'un texte (aperçu de corps, message d'erreur)."""
+    if not text or not values:
+        return text
+    for value in sorted(values, key=len, reverse=True):
+        if value in text:
+            text = text.replace(value, MASK)
+    return text
 
 
 def _headers_list(headers: httpx.Headers | None) -> list[list[str]]:
@@ -120,6 +158,10 @@ SUMMARY_FIELDS = (
     "error_type",
     "error_label",
     "started_at",
+    "success",
+    "success_reason",
+    "failed_step",
+    "step1_status_code",
 )
 
 
@@ -140,6 +182,10 @@ def status_matches(task: dict, status_filter: str | None) -> bool:
         return code == int(status_filter)
     if status_filter.startswith("err:"):
         return task.get("error_type") == status_filter[4:]
+    if status_filter in ("true", "false"):
+        return task.get("success") is (status_filter == "true")
+    if status_filter in ("step1", "step2"):
+        return task.get("failed_step") == int(status_filter[-1])
     return True
 
 
@@ -151,6 +197,8 @@ class TestRun:
             raise ValueError("Aucune route (direct ou proxy) sélectionnée")
         self.id = "t_" + time.strftime("%Y%m%d-%H%M%S") + "_" + secrets.token_hex(2)
         self.config = config
+        self.criterion = SuccessCriterion(config.success_status, config.success_json)
+        self.urls = [config.url] + ([config.url2] if config.url2 else [])
         self.routes = routes
         self.log_requests = log_requests
         self.state = "pending"  # pending, running, stopping, stopped, finished, failed
@@ -167,6 +215,7 @@ class TestRun:
         self._workers: list[asyncio.Task] = []
         self._runner: asyncio.Task | None = None
         self._summary_cache: tuple[float, int, dict] | None = None
+        self._limiter: RateLimiter | None = None
 
     # ------------------------------------------------------------------ jobs
     def _jobs(self) -> Iterator[Route]:
@@ -226,7 +275,7 @@ class TestRun:
             [r.label for r in self.routes],
         )
         ssl_ctx = self._ssl_context()
-        limiter = RateLimiter(self.config.rate_limit)
+        limiter = self._limiter = RateLimiter(self.config.rate_limit)
         jobs = self._jobs()
 
         async def worker() -> None:
@@ -281,16 +330,18 @@ class TestRun:
     def _touch(self, task: dict) -> None:
         self.updates.append(task["id"])
 
-    async def _execute(self, route: Route, client: httpx.AsyncClient) -> None:
-        cfg = self.config
-        task: dict[str, Any] = {
-            "id": len(self.tasks) + 1,
-            "route_id": route.id,
-            "proxy": route.label,
-            "state": "running",
-            "method": cfg.method,
-            "url": cfg.url,
-            "started_at": time.time(),
+    # Champs de la dernière étape recopiés au niveau de la tâche (tableau, export, filtres)
+    _MIRRORED = (
+        "status_code", "reason", "http_version", "ttfb_ms", "final_url", "redirect_count",
+        "redirects", "request_headers", "final_request_headers", "response_headers",
+        "body_preview", "body_bytes", "body_truncated", "body_binary", "content_type",
+    )
+
+    @staticmethod
+    def _new_step(number: int, url: str) -> dict[str, Any]:
+        return {
+            "step": number,
+            "url": url,
             "status_code": None,
             "reason": None,
             "http_version": None,
@@ -300,48 +351,109 @@ class TestRun:
             "redirect_count": 0,
             "redirects": [],
             "request_headers": [],
+            "final_request_headers": None,
             "response_headers": [],
             "body_preview": None,
             "body_bytes": None,
             "body_truncated": False,
             "body_binary": False,
             "content_type": None,
+            "cookies_sent": [],  # noms seulement
+            "cookies_set": [],  # noms seulement
             "error_type": None,
             "error_label": None,
             "error_detail": None,
             "note": None,
         }
+
+    def _mirror(self, task: dict, step: dict) -> None:
+        for key in self._MIRRORED:
+            task[key] = step[key]
+        if step["note"]:
+            task["note"] = step["note"]
+
+    async def _execute(self, route: Route, client: httpx.AsyncClient) -> None:
+        """Une tâche = une session : étape 1 (initialisation) puis étape 2 (vérifiée)."""
+        cfg = self.config
+        task: dict[str, Any] = {
+            "id": len(self.tasks) + 1,
+            "route_id": route.id,
+            "proxy": route.label,
+            "state": "running",
+            "method": cfg.method,
+            "url": cfg.url,
+            "url2": cfg.url2,
+            "started_at": time.time(),
+            "elapsed_ms": None,
+            "success": None,  # True / False une fois la tâche terminée
+            "success_reason": None,
+            "failed_step": None,  # 1 ou 2 si une erreur réseau a empêché une étape d'aboutir
+            "step1_status_code": None,
+            "steps": [],
+            "cookies": [],  # cookies de la session : noms et attributs, jamais les valeurs
+            "error_type": None,
+            "error_label": None,
+            "error_detail": None,
+            "note": None,
+        }
+        for key in self._MIRRORED:
+            task.setdefault(key, None)
+        task["redirect_count"], task["redirects"] = 0, []
         self.tasks.append(task)
         self._touch(task)
+
+        # Session propre à la tâche : le client du worker n'est utilisé que par une tâche
+        # à la fois, on lui donne un nouveau jar de cookies vide.
+        client.cookies = httpx.Cookies()
+        cookie_values: set[str] = set()
+        two_steps = len(self.urls) > 1
         t0 = time.perf_counter()
-        request = None
         try:
-            request = client.build_request(cfg.method, cfg.url, headers=cfg.headers)
-            task["request_headers"] = _headers_list(request.headers)
-            # httpx applique `timeout` à chaque phase ; ce plafond borne la durée totale.
-            await asyncio.wait_for(self._send(client, request, task, t0), timeout=cfg.timeout + 0.25)
-            task["state"] = "done"
-            if route.proxy and task["status_code"] == 407:
-                task["note"] = "Le proxy a refusé l'authentification (407 Proxy Authentication Required)"
+            for number, url in enumerate(self.urls, start=1):
+                last = number == len(self.urls)
+                step = self._new_step(number, url)
+                task["steps"].append(step)
+                ok, body, complete = await self._run_step(
+                    route, client, step, last and self.criterion.needs_body, cookie_values
+                )
+                self._scrub_step(step, client, cookie_values)
+                self._mirror(task, step)
+                if number == 1:
+                    task["step1_status_code"] = step["status_code"]
+                self._touch(task)
+                if not ok:
+                    prefix = f"Étape {number} : " if two_steps else ""
+                    task.update(
+                        state="error",
+                        success=False,
+                        failed_step=number,
+                        error_type=step["error_type"],
+                        error_label=prefix + (step["error_label"] or ""),
+                        error_detail=step["error_detail"],
+                        success_reason=f"{prefix}{step['error_label']} — aucune réponse exploitable",
+                    )
+                    break
+                if last:
+                    success, reason = self.criterion.evaluate(step["status_code"], body, complete)
+                    task.update(state="done", success=success,
+                                success_reason=scrub_cookie_values(reason, cookie_values))
         except asyncio.CancelledError:
-            task["state"] = "cancelled"
-            task["error_type"] = "cancelled"
-            task["error_label"] = ERROR_LABELS["cancelled"]
+            task.update(state="cancelled", success=None, error_type="cancelled",
+                        error_label=ERROR_LABELS["cancelled"])
             raise
-        except Exception as exc:  # noqa: BLE001 - on veut tout classer
-            if task["status_code"] is not None:
-                # Réponse reçue, mais le corps n'a pas pu être lu entièrement
-                task["state"] = "done"
-                code, label, detail = classify(exc)
-                task["error_type"], task["error_label"] = code, f"Corps incomplet : {label}"
-                task["error_detail"] = detail
-            else:
-                code, label, detail = classify(exc)
-                if route.proxy and code in ("connection_refused", "connect_timeout", "dns") and not task["redirects"]:
-                    label = f"{label} (proxy ou cible)"
-                task.update(state="error", error_type=code, error_label=label, error_detail=detail)
         finally:
             task["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            task["cookies"] = [
+                {
+                    "name": c.name,
+                    "domain": c.domain,
+                    "path": c.path,
+                    "secure": bool(c.secure),
+                    "http_only": c.has_nonstandard_attr("HttpOnly"),
+                    "expires": c.expires,
+                }
+                for c in client.cookies.jar
+            ]
             self._touch(task)
             if self.log_requests:
                 log.info(
@@ -349,69 +461,134 @@ class TestRun:
                     self.id,
                     task["id"],
                     route.label,
-                    cfg.url,
-                    task["status_code"] or task["error_type"],
+                    " puis ".join(self.urls),
+                    {True: "true", False: "false"}.get(task["success"], task["state"]),
                     task["elapsed_ms"],
                 )
 
-    async def _send(self, client: httpx.AsyncClient, request: httpx.Request, task: dict, t0: float) -> None:
+    @staticmethod
+    def _scrub_step(step: dict, client: httpx.AsyncClient, values: set[str]) -> None:
+        values.update(c.value for c in client.cookies.jar if c.value and len(c.value) >= 4)
+        for key in ("body_preview", "error_detail"):
+            step[key] = scrub_cookie_values(step[key], values)
+
+    async def _run_step(
+        self,
+        route: Route,
+        client: httpx.AsyncClient,
+        step: dict,
+        need_body: bool,
+        cookie_values: set[str],
+    ) -> tuple[bool, bytes | None, bool]:
+        """Exécute une étape. Retourne (aboutie, corps complet si demandé, corps lu en entier)."""
         cfg = self.config
+        if step["step"] > 1 and self._limiter:
+            # La limite de débit porte sur les requêtes HTTP : l'étape 1 a déjà
+            # obtenu son créneau dans le worker, les étapes suivantes attendent le leur.
+            await self._limiter.acquire()
+        t0 = time.perf_counter()
+        try:
+            request = client.build_request(cfg.method, step["url"], headers=cfg.headers)
+            step["request_headers"] = _headers_list(request.headers)
+            step["cookies_sent"] = cookie_names(request.headers.get("cookie"))
+            # httpx applique `timeout` à chaque phase ; ce plafond borne la durée de l'étape.
+            body, complete = await asyncio.wait_for(
+                self._send(client, request, step, t0, need_body, cookie_values), timeout=cfg.timeout + 0.25
+            )
+            if route.proxy and step["status_code"] == 407:
+                step["note"] = "Le proxy a refusé l'authentification (407 Proxy Authentication Required)"
+            return True, body, complete
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - on veut tout classer
+            code, label, detail = classify(exc)
+            if step["status_code"] is not None:
+                label = f"Réponse incomplète : {label}"
+            elif route.proxy and code in ("connection_refused", "connect_timeout", "dns") and not step["redirects"]:
+                label = f"{label} (proxy ou cible)"
+            step.update(error_type=code, error_label=label, error_detail=detail)
+            return False, None, False
+        finally:
+            step["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+    async def _send(
+        self,
+        client: httpx.AsyncClient,
+        request: httpx.Request,
+        step: dict,
+        t0: float,
+        need_body: bool,
+        cookie_values: set[str],
+    ) -> tuple[bytes | None, bool]:
+        cfg = self.config
+        # Le jar du client enregistre les Set-Cookie de chaque réponse, y compris des
+        # redirections intermédiaires, et calcule l'en-tête Cookie de chaque requête
+        # (domaine, chemin, Secure) : on ne touche jamais aux cookies à la main.
         response = await client.send(request, stream=True, follow_redirects=cfg.follow_redirects)
         try:
-            task["ttfb_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-            task["status_code"] = response.status_code
-            task["reason"] = response.reason_phrase
-            task["http_version"] = response.http_version
-            task["final_url"] = str(response.url)
-            task["response_headers"] = _headers_list(response.headers)
-            task["content_type"] = response.headers.get("content-type")
-            chain = []
-            for hop in response.history:
+            step["ttfb_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            step["status_code"] = response.status_code
+            step["reason"] = response.reason_phrase
+            step["http_version"] = response.http_version
+            step["final_url"] = str(response.url)
+            step["response_headers"] = _headers_list(response.headers)
+            step["content_type"] = response.headers.get("content-type")
+            chain, set_names = [], []
+            for hop in [*response.history, response]:
+                hop_set = []
+                for raw in hop.headers.get_list("set-cookie"):
+                    name, value = _set_cookie_parts(raw)
+                    hop_set.append(name)
+                    if len(value) >= 4:
+                        cookie_values.add(value)
+                set_names.extend(n for n in hop_set if n not in set_names)
+                if hop is response and not (300 <= hop.status_code < 400 and hop.headers.get("location")):
+                    continue
                 chain.append(
                     {
                         "status_code": hop.status_code,
                         "url": str(hop.url),
                         "location": hop.headers.get("location"),
-                        "followed": True,
+                        "followed": hop is not response,
+                        "cookies_sent": cookie_names(hop.request.headers.get("cookie")),
+                        "cookies_set": hop_set,
                     }
                 )
-            if 300 <= response.status_code < 400 and response.headers.get("location"):
-                chain.append(
-                    {
-                        "status_code": response.status_code,
-                        "url": str(response.url),
-                        "location": response.headers.get("location"),
-                        "followed": False,
-                    }
-                )
-            task["redirects"] = chain
-            task["redirect_count"] = len(response.history)
+            step["redirects"] = chain
+            step["redirect_count"] = len(response.history)
+            step["cookies_set"] = set_names
             if response.history:
-                task["request_headers"] = _headers_list(response.history[0].request.headers)
-                task["final_request_headers"] = _headers_list(response.request.headers)
-            self._touch(task)  # en-têtes visibles avant la fin du corps
+                step["request_headers"] = _headers_list(response.history[0].request.headers)
+                step["final_request_headers"] = _headers_list(response.request.headers)
+                step["cookies_sent_final"] = cookie_names(response.request.headers.get("cookie"))
 
             if cfg.method == "HEAD":
-                task["body_bytes"] = 0
-                return
+                step["body_bytes"] = 0
+                return None, True
             preview = bytearray()
+            full = bytearray() if need_body else None
             total = 0
+            complete = True
             async for chunk in response.aiter_bytes():
                 total += len(chunk)
                 if len(preview) < cfg.body_preview_bytes:
                     preview.extend(chunk[: cfg.body_preview_bytes - len(preview)])
+                if full is not None:
+                    full.extend(chunk)
                 if total >= cfg.max_body_bytes:
-                    task["body_truncated"] = True
+                    step["body_truncated"] = True
+                    complete = False
                     break
-            task["body_bytes"] = total
+            step["body_bytes"] = total
             if total > len(preview):
-                task["body_truncated"] = True
-            task["body_binary"] = b"\x00" in preview
+                step["body_truncated"] = True
+            step["body_binary"] = b"\x00" in preview
             encoding = response.encoding or "utf-8"
             try:
-                task["body_preview"] = preview.decode(encoding, errors="replace")
+                step["body_preview"] = preview.decode(encoding, errors="replace")
             except LookupError:
-                task["body_preview"] = preview.decode("utf-8", errors="replace")
+                step["body_preview"] = preview.decode("utf-8", errors="replace")
+            return (bytes(full) if full is not None else None), complete
         finally:
             await response.aclose()
 
@@ -458,6 +635,8 @@ class TestRun:
         responses = sum(r["responses"] for r in routes)
         errors = sum(r["errors"] for r in routes)
         cancelled = sum(r["cancelled"] for r in routes)
+        true = sum(r["true"] for r in routes)
+        false = sum(r["false"] for r in routes)
         end = self.finished_at or time.time()
         duration = (end - self.started_at) if self.started_at else 0.0
         not_started = self.planned - len(self.tasks) if self.state in ("stopped", "stopping", "finished", "failed") else 0
@@ -469,6 +648,8 @@ class TestRun:
             "responses": responses,
             "errors": errors,
             "cancelled": cancelled,
+            "true": true,
+            "false": false,
             "pending": max(0, self.planned - len(self.tasks)) if self.state in ("running", "pending") else 0,
             "not_started": max(0, not_started),
             "duration_s": round(duration, 2),
@@ -486,6 +667,7 @@ class TestRun:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "config": self.config.public(),
+            "criterion": self.criterion.describe(),
             "routes": [{"id": r.id, "label": r.label} for r in self.routes],
         }
 
@@ -501,13 +683,20 @@ class _RouteStats:
         self.error_types: dict[str, int] = {}
         self.latencies: list[float] = []
         self.final_urls: dict[str, int] = {}
+        self.true = 0
+        self.false = 0
+        self.failed_steps: dict[str, int] = {}
 
     def add(self, t: dict) -> None:
         if t["state"] == "cancelled":
             self.cancelled += 1
             return
         self.completed += 1
-        if t["status_code"] is not None:
+        if t["success"] is True:
+            self.true += 1
+        elif t["success"] is False:
+            self.false += 1
+        if t["state"] != "error":
             self.responses += 1
             key = str(t["status_code"])
             self.status_codes[key] = self.status_codes.get(key, 0) + 1
@@ -519,6 +708,8 @@ class _RouteStats:
             self.errors += 1
             key = t["error_type"] or "unknown"
             self.error_types[key] = self.error_types.get(key, 0) + 1
+            step = str(t.get("failed_step") or 1)
+            self.failed_steps[step] = self.failed_steps.get(step, 0) + 1
 
     def result(self) -> dict:
         lat = sorted(self.latencies)
@@ -529,7 +720,6 @@ class _RouteStats:
             k = max(0, min(len(lat) - 1, math.ceil(p / 100 * len(lat)) - 1))
             return lat[k]
 
-        ok = sum(v for k, v in self.status_codes.items() if k.startswith(("2", "3")))
         return {
             "route_id": self.route.id,
             "label": self.route.label,
@@ -537,7 +727,10 @@ class _RouteStats:
             "responses": self.responses,
             "errors": self.errors,
             "cancelled": self.cancelled,
-            "success_rate": round(100 * ok / self.completed, 1) if self.completed else None,
+            "true": self.true,
+            "false": self.false,
+            "success_rate": round(100 * self.true / self.completed, 1) if self.completed else None,
+            "failed_steps": dict(sorted(self.failed_steps.items())),
             "status_codes": dict(sorted(self.status_codes.items())),
             "error_types": {k: {"count": v, "label": ERROR_LABELS.get(k, k)} for k, v in self.error_types.items()},
             "latency_ms": {

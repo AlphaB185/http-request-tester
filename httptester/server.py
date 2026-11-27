@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
+from .criteria import CriterionError, SuccessCriterion
 from .engine import MAX_CONCURRENCY, MAX_TOTAL_REQUESTS, Route, TestConfig, TestRun
 from .exporter import to_csv, to_json
 from .proxies import SUPPORTED_SCHEMES, Proxy, ProxyParseError, ProxyStore
@@ -39,6 +40,9 @@ class ProxyImportIn(BaseModel):
 
 class TestIn(BaseModel):
     url: str
+    url2: str | None = None  # facultative : requête vérifiée, envoyée dans la même session
+    success_status: str = Field(default="2xx", max_length=200)
+    success_json: str | None = Field(default=None, max_length=100_000)
     method: Literal["GET", "HEAD"] = "GET"
     headers: list[tuple[str, str]] = []
     follow_redirects: bool = True
@@ -55,9 +59,11 @@ class TestIn(BaseModel):
     include_direct: bool = False
     body_preview_bytes: int = Field(default=4096, ge=0, le=65536)
 
-    @field_validator("url")
+    @field_validator("url", "url2")
     @classmethod
-    def _check_url(cls, value: str) -> str:
+    def _check_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
         value = value.strip()
         parts = urlsplit(value)
         if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -142,6 +148,20 @@ def create_app(
     # --------------------------------------------------------------- tests
     @app.post("/api/tests")
     async def create_test(body: TestIn) -> dict:
+        if not body.url:
+            raise HTTPException(400, "Indiquez l'URL de la première requête")
+        try:
+            criterion = SuccessCriterion(body.success_status, body.success_json)
+        except CriterionError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if criterion.needs_body and body.method == "HEAD":
+            raise HTTPException(400, "Un critère JSON demande un corps de réponse : utilisez GET plutôt que HEAD")
+        if body.url2 and any(name.lower() == "cookie" for name, _ in body.headers):
+            raise HTTPException(
+                400,
+                "En mode deux URL, les cookies sont gérés par la session : retirez l'en-tête Cookie personnalisé "
+                "(il remplacerait les cookies reçus à l'étape 1).",
+            )
         routes: list[Route] = []
         if body.connection == "direct":
             routes.append(Route.direct())
@@ -174,6 +194,9 @@ def create_app(
             proxy_mode=mode,
             include_direct=body.include_direct,
             body_preview_bytes=body.body_preview_bytes,
+            url2=body.url2,
+            success_status=body.success_status,
+            success_json=body.success_json if criterion.needs_body else None,
         )
         run = TestRun(config, routes, log_requests=log_requests)
         runs[run.id] = run

@@ -237,3 +237,136 @@ def test_api_end_to_end_and_exports_without_password():
         assert all(r["route_id"] == ids[0] for r in json.loads(json_text)["results"])
         only_5xx = client.get(f"/api/tests/{run['id']}/export", params={"format": "json", "status": "5xx"}).json()
         assert all(500 <= r["status_code"] < 600 for r in only_5xx["results"])
+
+
+# ------------------------------------------------- scénario en deux étapes
+from httptester.criteria import CriterionError, SuccessCriterion, json_matches, parse_status_spec  # noqa: E402
+
+EXPECT_TRUE = '{"success": true}'
+
+
+def two_steps(url1, url2, success_json=EXPECT_TRUE, **kw) -> TestRun:
+    return run_test(url1, url2=url2, success_json=success_json, **kw)
+
+
+def test_cookie_set_by_step1_is_required_by_step2():
+    """Test demandé : l'URL 1 pose un cookie, l'URL 2 ne renvoie true que si elle le reçoit."""
+    ok = two_steps(f"{TARGET}/cookie/set", f"{TARGET}/cookie/check").tasks[0]
+    assert ok["success"] is True and ok["failed_step"] is None
+    assert ok["steps"][0]["cookies_set"] == ["demo_session"]
+    assert ok["steps"][1]["cookies_sent"] == ["demo_session"]
+    assert [c["name"] for c in ok["cookies"]] == ["demo_session"]
+
+    # Témoin : sans cookie, le serveur répond 200 avec {"success": false} -> false
+    ko = two_steps(f"{TARGET}/ok", f"{TARGET}/cookie/check").tasks[0]
+    assert ko["status_code"] == 200 and ko["success"] is False
+    assert ko["failed_step"] is None and ko["steps"][1]["cookies_sent"] == []
+    assert "success" in ko["success_reason"] and "attendu true" in ko["success_reason"]
+
+
+def test_cookie_received_during_redirect_is_kept():
+    t = two_steps(f"{TARGET}/cookie/set?redirect=/ok", f"{TARGET}/cookie/check").tasks[0]
+    assert t["steps"][0]["redirects"][0]["cookies_set"] == ["demo_session"]
+    assert t["success"] is True
+
+
+def test_cookie_scope_secure_and_path_respected():
+    secure = two_steps(f"{TARGET}/cookie/set?secure=1", f"{TARGET}/cookie/check").tasks[0]
+    assert secure["cookies"][0]["secure"] is True
+    assert secure["steps"][1]["cookies_sent"] == [] and secure["success"] is False  # HTTP en clair
+    scoped = two_steps(f"{TARGET}/cookie/set?path=/prive", f"{TARGET}/cookie/check").tasks[0]
+    assert scoped["steps"][1]["cookies_sent"] == [] and scoped["success"] is False
+
+
+def test_each_parallel_task_has_its_own_session():
+    run = two_steps(f"{TARGET}/cookie/set?unique=1", f"{TARGET}/cookie/count",
+                    total_requests=60, concurrency=6)
+    assert [t["success"] for t in run.tasks] == [True] * 60
+    assert all(len(t["cookies"]) == 1 for t in run.tasks)
+    assert len({t["cookies"][0]["name"] for t in run.tasks}) == 60
+
+
+def test_two_steps_through_http_and_socks_proxies():
+    routes = [Route.from_proxy(good_http()), Route.from_proxy(good_socks())]
+    run = two_steps(f"{TARGET}/cookie/set", f"{TARGET}/cookie/check", routes=routes,
+                    total_requests=5, concurrency=4, proxy_mode="compare")
+    assert len(run.tasks) == 10 and all(t["success"] for t in run.tasks)
+    via = two_steps(f"{TARGET}/cookie/set", f"{TARGET}/headers", success_json=None,
+                    routes=[Route.from_proxy(good_http())]).tasks[0]
+    assert "httptester-demo-http-proxy" in via["steps"][1]["body_preview"]  # même proxy à l'étape 2
+
+
+def test_network_error_reports_failed_step():
+    dead = f"http://127.0.0.1:{_free_port()}/"
+    t1 = two_steps(dead, f"{TARGET}/cookie/check").tasks[0]
+    assert t1["success"] is False and t1["failed_step"] == 1 and len(t1["steps"]) == 1
+    assert t1["error_type"] == "connection_refused" and t1["error_label"].startswith("Étape 1")
+    t2 = two_steps(f"{TARGET}/cookie/set", dead).tasks[0]
+    assert t2["success"] is False and t2["failed_step"] == 2
+    assert t2["step1_status_code"] == 200 and t2["error_label"].startswith("Étape 2")
+
+
+def test_default_criterion_is_2xx():
+    assert two_steps(f"{TARGET}/ok", f"{TARGET}/status/204", success_json=None).tasks[0]["success"] is True
+    t = two_steps(f"{TARGET}/ok", f"{TARGET}/status/500", success_json=None).tasks[0]
+    assert t["success"] is False and "500" in t["success_reason"]
+    assert run_test(f"{TARGET}/ok").tasks[0]["success"] is True  # une seule URL
+    assert run_test(f"{TARGET}/status/404").tasks[0]["success"] is False
+
+
+def test_cookie_values_are_never_exposed():
+    value = "valeur-de-cookie-0123456789"
+    url1 = f"{TARGET}/cookie/set?value={value}&redirect=/ok"
+    run = two_steps(url1, f"{TARGET}/headers", success_json=None)  # /headers renvoie les en-têtes reçus
+    task = run.tasks[0]
+    assert task["steps"][1]["cookies_sent"] == ["demo_session"]
+    assert "demo_session=••••" in task["steps"][1]["body_preview"]
+    # La valeur n'apparaît nulle part, hormis dans l'URL saisie par l'utilisateur
+    from httptester.exporter import to_csv, to_json
+    for text in (json.dumps(task), to_json(run, run.tasks), to_csv(run.tasks)):
+        assert value not in text.replace(url1, "").replace(json.dumps(url1)[1:-1], "")
+
+
+def test_criterion_rules():
+    assert parse_status_spec("2xx,302") == [(200, 299), (302, 302)]
+    assert parse_status_spec("200-204") == [(200, 204)]
+    with pytest.raises(CriterionError):
+        parse_status_spec("2x")
+    with pytest.raises(CriterionError):
+        SuccessCriterion("2xx", "{success: true}")
+    assert json_matches({"success": True, "extra": 1}, {"success": True})[0]
+    assert not json_matches({"success": 1}, {"success": True})[0]  # 1 n'est pas true
+    assert not json_matches({"data": {"ok": False}}, {"data": {"ok": True}})[0]
+    crit = SuccessCriterion("2xx", EXPECT_TRUE)
+    assert crit.evaluate(200, b'{"success": false}') == (False, "JSON non conforme : « success » = false, attendu true")
+    assert crit.evaluate(200, b"<html>")[0] is False
+    assert crit.evaluate(500, b'{"success": true}')[0] is False
+
+
+def test_api_two_steps_validation_and_export():
+    app = create_app(ProxyStore())
+    with TestClient(app) as client:
+        base = {"url": f"{TARGET}/cookie/set", "url2": f"{TARGET}/cookie/check"}
+        assert client.post("/api/tests", json={**base, "success_json": "{oups"}).status_code == 400
+        assert client.post("/api/tests", json={**base, "method": "HEAD", "success_json": EXPECT_TRUE}).status_code == 400
+        assert client.post("/api/tests", json={**base, "headers": [["Cookie", "a=b"]]}).status_code == 400
+        assert client.post("/api/tests", json={**base, "success_status": "abc"}).status_code == 400
+        run = client.post("/api/tests", json={**base, "success_json": EXPECT_TRUE, "total_requests": 10}).json()
+        for _ in range(100):
+            res = client.get(f"/api/tests/{run['id']}/results").json()
+            if res["state"] == "finished":
+                break
+            time.sleep(0.1)
+        assert res["summary"]["totals"]["true"] == 10
+        assert all(t["success"] is True for t in res["tasks"])
+        rows = client.get(f"/api/tests/{run['id']}/export", params={"format": "csv", "status": "true"}).text
+        lines = rows.strip().splitlines()
+        assert len(lines) == 11 and lines[0].lstrip("﻿").startswith("id,proxy,success")
+        assert all(",true," in line for line in lines[1:])
+
+
+def test_rate_limit_counts_each_http_request():
+    start = time.perf_counter()
+    run = two_steps(f"{TARGET}/cookie/set", f"{TARGET}/cookie/check", total_requests=6, concurrency=10, rate_limit=20)
+    assert all(t["success"] for t in run.tasks)
+    assert time.perf_counter() - start >= 0.5  # 12 requêtes = 11 intervalles de 50 ms

@@ -100,6 +100,7 @@ async def worker(
     true_path: Path,
     stats: dict[str, int],
     limit_per_ip: int,
+    next_upstream,
 ) -> None:
     out = out_path.open("a", encoding="utf-8", newline="")
     writer = csv.writer(out, delimiter=";", lineterminator="\n")
@@ -188,7 +189,7 @@ async def run(args: argparse.Namespace) -> None:
 
     try:
         await asyncio.gather(*[
-            worker(b, base, rotator, queue, links, out_path, true_path, stats, args.per_ip)
+            worker(b, base, rotator, queue, links, out_path, true_path, stats, args.per_ip, next_upstream)
             for b in browsers
         ])
     finally:

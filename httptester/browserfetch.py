@@ -42,16 +42,11 @@ CHROME_PATHS = (
 )
 
 DEFAULT_FLAGS: tuple[str, ...] = (
-    "--disable-gpu",
+    # Volontairement minimal : --disable-extensions, --disable-background-networking
+    # ou --disk-cache-size=1 font echouer le chargement des pages protegees (WAF).
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-session-crashed-bubble",
-    "--disable-extensions",
-    "--disable-background-networking",
-    "--disable-application-cache",
-    "--disk-cache-size=1",
-    "--media-cache-size=1",
-    "--renderer-process-limit=2",
     "--lang=fr-FR",
     "--accept-lang=fr-FR,fr;q=0.9",
     "--disable-blink-features=AutomationControlled",

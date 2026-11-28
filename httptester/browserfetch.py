@@ -214,6 +214,31 @@ class ChromeBrowser:
                 if message.get("id") == 1:
                     return message.get("result", {})
 
+    async def visit(self, url: str, timeout: float = 25.0) -> FetchResult:
+        """Ouvre l'URL comme un lien collé (navigation document) et lit le texte affiché.
+
+        C'est ce que fait un visiteur humain ; certains WAF refusent les requêtes
+        ``fetch()`` (en-têtes XHR) tout en servant normalement le document.
+        """
+        started = time.monotonic()
+        try:
+            await self._call("Page.navigate", {"url": url})
+        except Exception as exc:
+            return FetchResult(url=url, error=str(exc), browser=self.name)
+        for _ in range(int(timeout)):
+            await asyncio.sleep(1.0)
+            result = await self._call(
+                "Runtime.evaluate",
+                {"expression": "document.readyState + '|' + (document.body ? document.body.innerText.slice(0,400) : '')",
+                 "returnByValue": True},
+            )
+            raw = str(result.get("result", {}).get("value") or "")
+            if raw.startswith("complete|"):
+                body = raw.split("|", 1)[1]
+                if body:
+                    return FetchResult(url=url, body=body, elapsed=time.monotonic() - started, browser=self.name)
+        return FetchResult(url=url, error="page vide", elapsed=time.monotonic() - started, browser=self.name)
+
     async def fetch(self, url: str, timeout: float = 20.0) -> FetchResult:
         """Exécute ``fetch(url)`` dans la page courante et renvoie statut + corps."""
         script = """(async () => {

@@ -183,7 +183,16 @@ async def run(args: argparse.Namespace) -> None:
             cdp_port=args.cdp_base + index,
             headless=args.headless,
         )
-        await browser.start()
+        try:
+            await browser.start()
+        except Exception as exc:  # port CDP pris par un Chrome residuel
+            log.warning("%s: demarrage KO (%s), nouvel essai sur le port %s", browser.name, exc, browser.cdp_port + 50)
+            browser.cdp_port += 50
+            try:
+                await browser.start()
+            except Exception as exc2:
+                log.error("%s abandonne: %s", browser.name, exc2)
+                continue
         browsers.append(browser)
         log.info("%s prêt (CDP %s)", browser.name, browser.cdp_port)
 

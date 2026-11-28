@@ -96,7 +96,7 @@ async def worker(
         except asyncio.QueueEmpty:
             break
 
-        for attempt in range(3):
+        for attempt in range(6):
             username = rotator.next_username(force=attempt > 0)
             await browser.rotate_session(
                 Upstream(upstream.host, upstream.port, username, upstream.password)

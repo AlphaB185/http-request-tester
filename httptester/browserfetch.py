@@ -234,7 +234,7 @@ class ChromeBrowser:
                     return FetchResult(url=url, body=body, elapsed=time.monotonic() - started, browser=self.name)
         return FetchResult(url=url, error="page vide", elapsed=time.monotonic() - started, browser=self.name)
 
-    async def fetch(self, url: str, timeout: float = 20.0) -> FetchResult:
+    async def fetch(self, url: str, timeout: float = 9.0) -> FetchResult:
         """Exécute ``fetch(url)`` dans la page courante et renvoie statut + corps."""
         script = """(async () => {
           const started = performance.now();

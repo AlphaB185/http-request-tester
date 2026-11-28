@@ -112,12 +112,12 @@ async def worker(
         except asyncio.QueueEmpty:
             break
 
-        for attempt in range(6):
+        for attempt in range(8):
             await browser.rotate_session(next_upstream())
             # nouvelle IP : pas de rechargement (12 s perdues) — le fetch part
             # directement par le nouveau tunnel ; on ne recharge qu'au demarrage
             await asyncio.sleep(random.uniform(0.8, 1.6))
-            result = await browser.fetch(links[code])
+            result = await browser.fetch(links[code], timeout=9.0)
             verdict = result.verdict
             if verdict is None:
                 stats["blocked"] += 1

@@ -101,8 +101,8 @@ async def worker(
             await browser.rotate_session(
                 Upstream(upstream.host, upstream.port, username, upstream.password)
             )
-            # nouvelle IP -> on recharge la page comme un visiteur normal
-            await browser.reload_home()
+            # nouvelle IP : pas de rechargement (12 s perdues) — le fetch part
+            # directement par le nouveau tunnel ; on ne recharge qu'au demarrage
             await asyncio.sleep(random.uniform(0.8, 1.6))
             result = await browser.visit(links[code])
             verdict = result.verdict

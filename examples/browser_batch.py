@@ -101,7 +101,9 @@ async def worker(
             await browser.rotate_session(
                 Upstream(upstream.host, upstream.port, username, upstream.password)
             )
-            await asyncio.sleep(1.0)
+            # nouvelle IP -> on recharge la page comme un visiteur normal
+            await browser.reload_home()
+            await asyncio.sleep(random.uniform(0.8, 1.6))
             result = await browser.fetch(links[code])
             verdict = result.verdict
             if verdict is None:

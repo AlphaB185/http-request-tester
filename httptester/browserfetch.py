@@ -141,6 +141,7 @@ class ChromeBrowser:
             await self._call("Emulation.setLocaleOverride", {"locale": "fr-FR"})
         except Exception:
             log.debug("overrides emulation indisponibles", exc_info=True)
+        await self.wait_loaded()
 
     async def _wait_cdp(self, timeout: float = 30.0) -> None:
         deadline = time.monotonic() + timeout
@@ -170,6 +171,27 @@ class ChromeBrowser:
     async def rotate_session(self, upstream: Upstream) -> None:
         """Change l'IP de sortie sans toucher au navigateur."""
         await self.relay.set_upstream(upstream)
+
+    async def wait_loaded(self, timeout: float = 30.0) -> bool:
+        """Attend que la page courante ait un titre (document servi)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if await self.title():
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(1.0)
+        return False
+
+    async def reload_home(self, timeout: float = 30.0) -> bool:
+        """Re-navigue vers start_url apres un changement d'IP."""
+        try:
+            await self._call("Page.navigate", {"url": self.start_url})
+        except Exception:
+            return False
+        await asyncio.sleep(1.0)
+        return await self.wait_loaded(timeout)
 
     async def title(self) -> str:
         result = await self._call("Runtime.evaluate", {"expression": "document.title", "returnByValue": True})

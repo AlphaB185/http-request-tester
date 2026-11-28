@@ -50,6 +50,7 @@ class AuthRelay:
         self._server: asyncio.AbstractServer | None = None
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
+        self._tunnels: set[asyncio.StreamWriter] = set()
 
     async def set_upstream(self, upstream: Upstream) -> None:
         async with self._lock:
@@ -152,7 +153,11 @@ class AuthRelay:
             up_writer.write(b"\r\n".join(out) + b"\r\n\r\n")
             await up_writer.drain()
 
-        await asyncio.gather(
-            self._pipe(up_reader, writer),
-            self._pipe(reader, up_writer),
-        )
+        self._tunnels.add(writer)
+        try:
+            await asyncio.gather(
+                self._pipe(up_reader, writer),
+                self._pipe(reader, up_writer),
+            )
+        finally:
+            self._tunnels.discard(writer)

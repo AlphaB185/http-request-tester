@@ -64,7 +64,17 @@ class AuthRelay:
         task.add_done_callback(self._tasks.discard)
 
     async def start(self) -> int:
-        self._server = await asyncio.start_server(self._spawn, self.listen_host, self.listen_port)
+        last = None
+        for _ in range(6):
+            try:
+                self._server = await asyncio.start_server(self._spawn, self.listen_host, self.listen_port)
+                break
+            except OSError as exc:  # port ephemere deja pris (beaucoup de relais en parallele)
+                last = exc
+                self.listen_port = 0
+                await asyncio.sleep(0.3)
+        if self._server is None:
+            raise last or OSError("impossible de demarrer le relais")
         self.listen_port = self._server.sockets[0].getsockname()[1]
         return self.listen_port
 

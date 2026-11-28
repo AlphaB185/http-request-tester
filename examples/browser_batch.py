@@ -65,6 +65,21 @@ def load_done(path: Path) -> dict[str, str]:
     return done
 
 
+def read_proxy_list(path: Path) -> list[Upstream]:
+    """Toutes les lignes du fichier, dans l'ordre (sessions distinctes)."""
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            try:
+                out.append(Upstream.from_line(line))
+            except ValueError:
+                continue
+    if not out:
+        raise SystemExit("aucun proxy exploitable dans le fichier")
+    return out
+
+
 def read_proxy_file(path: Path) -> tuple[Upstream, SessionRotator]:
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
@@ -97,10 +112,7 @@ async def worker(
             break
 
         for attempt in range(6):
-            username = rotator.next_username(force=attempt > 0)
-            await browser.rotate_session(
-                Upstream(upstream.host, upstream.port, username, upstream.password)
-            )
+            await browser.rotate_session(next_upstream())
             # nouvelle IP : pas de rechargement (12 s perdues) — le fetch part
             # directement par le nouveau tunnel ; on ne recharge qu'au demarrage
             await asyncio.sleep(random.uniform(0.8, 1.6))
@@ -141,8 +153,19 @@ async def run(args: argparse.Namespace) -> None:
     if not todo:
         return
 
+    proxies = read_proxy_list(Path(args.proxy_file))
     base, rotator = read_proxy_file(Path(args.proxy_file))
     rotator.quota = args.per_ip
+    cursor = {"i": 0}
+
+    def next_upstream() -> Upstream:
+        """Session suivante : ligne du fichier si dispo, sinon sid aleatoire."""
+        if len(proxies) > 1:
+            cursor["i"] += 1
+            return proxies[cursor["i"] % len(proxies)]
+        return Upstream(base.host, base.port, rotator.next_username(force=True), base.password)
+
+    log.info("%s sessions disponibles dans le fichier", len(proxies))
 
     queue: asyncio.Queue = asyncio.Queue()
     for code in todo:
